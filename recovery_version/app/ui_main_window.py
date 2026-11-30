@@ -116,19 +116,32 @@ class MainWindow(QMainWindow):
 
         # קורא config.json לתכונות recovery mode
         self.recovery_mode = False
+        self.keep_alert_minutes = 7.0
         config_path = self.base_dir / "config.json"
         if config_path.exists():
             try:
                 with config_path.open("r", encoding="utf-8") as f:
                     config = json.load(f)
-                    self.recovery_mode = config.get("recovery_mode", {}).get("enabled", False)
+                    recovery_cfg = config.get("recovery_mode", {})
+                    self.recovery_mode = recovery_cfg.get("enabled", False)
+                    self.keep_alert_minutes = float(
+                        recovery_cfg.get("keep_alert_minutes", self.keep_alert_minutes)
+                    )
                     if self.recovery_mode:
-                        self.logger.info("✅ RECOVERY MODE ENABLED - התראות יסתמנו בירוק 7 דקות")
+                        self.logger.info(
+                            "✅ RECOVERY MODE ENABLED - התראות יסתמנו בירוק %g דקות",
+                            self.keep_alert_minutes,
+                        )
             except Exception as e:
                 self.logger.warning("Unable to load config.json: %s", e)
 
         # Core state
-        self.core = MonitorCore(down_after=3, up_after=2, recovery_mode=self.recovery_mode)
+        self.core = MonitorCore(
+            down_after=3,
+            up_after=2,
+            recovery_mode=self.recovery_mode,
+            keep_alert_minutes=self.keep_alert_minutes,
+        )
         self.core.ensure_targets(self.targets)
         self._apply_disabled_now()  # ✅ מוחק התראות לקווים disabled מיד
 
@@ -427,9 +440,11 @@ class MainWindow(QMainWindow):
         ]
 
         # ---- Beep once per cycle if NEW alerts appeared ----
+        # קו ירוק (חזר) לא נספר, כדי שנפילה חוזרת שלו תצפצף שוב
         current_ids = {
             f"{r.site_name}|{r.role}|{r.line_code}|{r.ip}"
             for r in rows
+            if not r.is_recovered
         }
         new_ids = current_ids - self._prev_active_alert_ids
         if new_ids:

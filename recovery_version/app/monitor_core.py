@@ -30,10 +30,17 @@ class ActiveAlert:
 
 
 class MonitorCore:
-    def __init__(self, down_after: int = 3, up_after: int = 2, recovery_mode: bool = False) -> None:
+    def __init__(
+        self,
+        down_after: int = 3,
+        up_after: int = 2,
+        recovery_mode: bool = False,
+        keep_alert_minutes: float = 7,
+    ) -> None:
         self.down_after = down_after
         self.up_after = up_after
-        self.recovery_mode = recovery_mode  # True = התראות מחוזרות יסתמנו בירוק 7 דקות ויעלמו
+        self.recovery_mode = recovery_mode  # True = קו שחזר יסומן בירוק למשך keep_alert_minutes ואז ייעלם
+        self.keep_alert_seconds = keep_alert_minutes * 60
         self.state: Dict[str, LineState] = {}
 
     def ensure_targets(self, targets: List[LineTarget]) -> None:
@@ -48,6 +55,7 @@ class MonitorCore:
             st.fail_streak = 0
             st.ok_streak = 0
             st.down_since = None
+            st.recovered_at = None
 
 
     def update_one(self, target: LineTarget, ok: bool, now: Optional[datetime] = None) -> Tuple[bool, bool]:
@@ -61,24 +69,23 @@ class MonitorCore:
             st.ok_streak += 1
             st.fail_streak = 0
             if st.is_down and st.ok_streak >= self.up_after:
+                st.is_down = False
+                st.ok_streak = 0
+                went_up = True
                 if self.recovery_mode:
-                    # Recovery mode: סמן את הזמן שהחזיר, אבל אל תמחק את ההתראה עדיין
+                    # Recovery mode: שומר את down_since כדי להציג התראה ירוקה
                     st.recovered_at = now
-                    went_up = True
                 else:
                     # Mode רגיל: מחק מיד
-                    st.is_down = False
                     st.down_since = None
-                    st.ok_streak = 0
-                    went_up = True
         else:
             st.fail_streak += 1
             st.ok_streak = 0
-            # כשיש כישלון חדש, טוהר את recovered_at
-            st.recovered_at = None
+            # כישלון בודד לא מבטל התראה ירוקה; רק נפילה מלאה (down_after) מחליפה אותה
             if (not st.is_down) and st.fail_streak >= self.down_after:
                 st.is_down = True
                 st.down_since = now
+                st.recovered_at = None
                 went_down = True
 
         return went_down, went_up
@@ -125,9 +132,11 @@ class MonitorCore:
 
         return severity
 
-    def get_active_alerts(self, targets: List[LineTarget]) -> List[ActiveAlert]:
+    def get_active_alerts(
+        self, targets: List[LineTarget], now: Optional[datetime] = None
+    ) -> List[ActiveAlert]:
         sev_map = self._site_severity_map(targets)
-        now = datetime.now()
+        now = now or datetime.now()
 
         alerts: List[ActiveAlert] = []
         for t in targets:
@@ -138,9 +147,9 @@ class MonitorCore:
             # אם הקו אינו בstatus down, בדוק אם הוא recovered
             if not st.is_down:
                 if self.recovery_mode and st.recovered_at:
-                    # בrecovery mode - החזק התראה ירוקה למשך 7 דקות
+                    # בrecovery mode - החזק התראה ירוקה למשך keep_alert_minutes
                     elapsed_seconds = (now - st.recovered_at).total_seconds()
-                    if elapsed_seconds < 420:  # 420 = 7 דקות
+                    if elapsed_seconds < self.keep_alert_seconds:
                         alerts.append(
                             ActiveAlert(
                                 site_name=t.site_name,
@@ -155,12 +164,10 @@ class MonitorCore:
                             )
                         )
                     else:
-                        # הסר את ההתראה בשלמותה אחרי 7 דקות
-                        st.is_down = False
+                        # הזמן עבר - הסר את ההתראה. לא מאפסים fail_streak כדי
+                        # לא לעכב זיהוי של נפילה חדשה שכבר בספירה
                         st.down_since = None
                         st.recovered_at = None
-                        st.fail_streak = 0
-                        st.ok_streak = 0
                 continue
 
             # קו עדיין למטה
