@@ -94,6 +94,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self._prev_active_alert_ids: set[str] = set()
+        self._paused_sites: set[str] = set()  # אתרים שנמצאים כרגע בשעות ללא בדיקה
         self.setWindowTitle("ניטור קווי תקשורת – תקלות פעילות")
         self.setMinimumSize(1100, 650)
         # בסיס + לוגים
@@ -298,6 +299,21 @@ class MainWindow(QMainWindow):
             # לא להפיל UI על זה
             self.logger.exception("Failed applying disabled targets")
 
+    def _apply_paused_now(self, now: datetime) -> None:
+        """
+        מאפס מצב לקווים שנמצאים בשעות ללא בדיקה (SkipHours), כך שההתראות
+        נעלמות, ובסוף ההפסקה הספירה מתחילה מחדש. רושם ללוג כניסה ויציאה.
+        """
+        paused = [t for t in self.targets if t.enabled and t.is_paused(now)]
+        self.core.disable_targets({t.target_id for t in paused})
+
+        paused_sites = {t.site_name for t in paused}
+        for site in sorted(paused_sites - self._paused_sites):
+            self.logger.info('PAUSE  | site="%s" entered SkipHours', site)
+        for site in sorted(self._paused_sites - paused_sites):
+            self.logger.info('RESUME | site="%s" no longer paused', site)
+        self._paused_sites = paused_sites
+
     def _check_csv_reload(self) -> None:
         if not self.csv_path.exists():
             return
@@ -381,18 +397,21 @@ class MainWindow(QMainWindow):
         if self._ping_worker is not None and self._ping_worker.isRunning():
             return
 
-        # ✅ מנטרים רק enabled
-        active_targets = [t for t in self.targets if getattr(t, "enabled", True)]
+        # ✅ מנטרים רק enabled, ורק מחוץ לשעות SkipHours
+        now = datetime.now()
+        self._apply_paused_now(now)
+        active_targets = [t for t in self.targets if t.is_monitored(now)]
 
         # אם אין קווים פעילים – מנקים תצוגה ומעדכנים סטטוס
         if not active_targets:
             self.model.set_alerts([])
+            self._prev_active_alert_ids = set()
             self.lbl_last.setText("בדיקה אחרונה: " + datetime.now().strftime("%H:%M:%S"))
             self._refresh_status_bar()
             return
 
         # Snapshot "now" so all results in this cycle share the same timestamp
-        self._ping_now = datetime.now()
+        self._ping_now = now
 
         # Launch worker – result collection happens off the main thread
         self._ping_worker = _PingWorker(active_targets, self.pool, self.logger)
@@ -421,8 +440,8 @@ class MainWindow(QMainWindow):
         for msg in went_up_events:
             self.logger.info("UP   | %s", msg)
 
-        # ✅ בונים רשימת התראות להצגה (רק קווים פעילים)
-        active_targets = [t for t in self.targets if getattr(t, "enabled", True)]
+        # ✅ בונים רשימת התראות להצגה (רק קווים פעילים שלא בשעות SkipHours)
+        active_targets = [t for t in self.targets if t.is_monitored(now)]
         active_alerts = self.core.get_active_alerts(active_targets)
 
         rows = [
@@ -473,4 +492,5 @@ class MainWindow(QMainWindow):
         disabled_count = len(self.targets) - enabled_count
         self.lbl_counts.setText(
             f"תקלות פעילות: {active_alerts} | אתרים: {sites} | פעילים: {enabled_count} | מושבתים: {disabled_count}"
+            f" | אתרים בהשהיה: {len(self._paused_sites)}"
         )
