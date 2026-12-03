@@ -1,0 +1,12 @@
+{
+  "mode": "client",
+  "notes": {
+    "shared_dir": "\\\\MONITOR-PC\\monitor_shared",
+    "presets": [
+      "הפסקת חשמל",
+      "תקלה כללית",
+      "נפתחה קריאה לבזק",
+      "טכנאי בדרך"
+    ]
+  }
+}

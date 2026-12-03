@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
+import getpass
 from pathlib import Path
+import threading
 import time
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QModelIndex, QObject, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QPalette, QColor
 from PySide6.QtWidgets import (
     QMainWindow,
@@ -18,12 +20,34 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 
-from .alerts_model import AlertsTableModel, AlertRow
+from .alerts_model import AlertsTableModel, AlertRow, NOTES_COLUMN
+from .app_config import load_config
 from .csv_loader import load_targets, LineTarget
 from .logger_setup import setup_logger
 from .monitor_core import MonitorCore
+from .note_dialog import NoteDialog
+from .notes_store import (
+    Note,
+    append_history,
+    delete_note,
+    read_notes,
+    read_status,
+    write_note,
+    write_status,
+)
 from .ping_engine import ping_once_windows
 import winsound
+
+
+# How often the notes folder is re-read (monitor and support stations)
+NOTES_POLL_MS = 3_000
+# A note with no active alert is archived and removed after this long. Long
+# enough that after a monitor restart the alerts are back before notes go.
+ORPHAN_NOTE_GRACE = timedelta(minutes=10)
+# Support station: warn when status.json has not changed for this long
+STATUS_STALE_AFTER = timedelta(seconds=60)
+# Support station: tolerate short read failures (file being swapped) before warning
+CONNECTION_GRACE = timedelta(seconds=15)
 
 
 # ---------------------------------------------------------------------------
@@ -89,16 +113,91 @@ class _PingWorker(QThread):
         self.done.emit(results)
 
 
+class _ClientReader(QObject):
+    """
+    Support station: reads status.json + notes off the main thread. When the
+    monitor PC is off, a UNC read can hang for ~40 seconds; the window must
+    stay responsive meanwhile. A daemon thread (not QThread) so a read that is
+    still stuck never blocks closing the app.
+    """
+
+    done = Signal(object)  # emits (updated_at, rows, notes) or an Exception
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.busy = False
+
+    def start(self, shared_dir: Path) -> None:
+        self.busy = True
+        threading.Thread(target=self._run, args=(shared_dir,), daemon=True).start()
+
+    def _run(self, shared_dir: Path) -> None:
+        try:
+            updated_at, alert_dicts = read_status(shared_dir)
+            rows = [AlertRow.from_dict(d) for d in alert_dicts]
+            notes = read_notes(shared_dir)
+            result = (updated_at, rows, notes)
+        except Exception as e:  # OSError, bad JSON, missing keys
+            result = e
+        self.done.emit(result)  # queued to the main thread
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self._prev_active_alert_ids: set[str] = set()
         self._paused_sites: set[str] = set()  # אתרים שנמצאים כרגע בשעות ללא בדיקה
-        self.setWindowTitle("ניטור קווי תקשורת – תקלות פעילות")
         self.setMinimumSize(1100, 650)
         # בסיס + לוגים
         self.base_dir = Path.cwd()
         self.logger = setup_logger(self.base_dir)
+
+        # config.json: מצב העמדה (ניטור / תומך) והגדרות הערות הטיפול
+        self.config, config_error = load_config(self.base_dir)
+        if config_error:
+            self.logger.warning("CONFIG | config.json ignored, using defaults: %s", config_error)
+        self.is_client = self.config.is_client
+        # בעמדת תומך ההערות הן כל הטעם, לכן תמיד פעילות
+        self.notes_enabled = self.is_client or self.config.notes.enabled
+        self.shared_dir = self.config.notes.shared_dir
+        self.user_name = getpass.getuser()
+
+        self.notes: dict[str, Note] = {}
+        self._current_rows: dict[str, AlertRow] = {}       # key -> alert, to log the note when it closes
+        self._orphan_since: dict[str, datetime] = {}        # note key -> first time seen without an alert
+        self._shared_error: str | None = None               # last shared-folder error, logged once
+        self._notes_loaded = False                          # first read only loads; later reads log changes
+        self.history_path = self.base_dir / "logs" / "notes_history.csv"
+
+        if self.is_client:
+            self.setWindowTitle("עמדת תומך – תקלות פעילות")
+            self._init_client_state()
+        else:
+            self.setWindowTitle("ניטור קווי תקשורת – תקלות פעילות")
+            self._init_monitor_state()
+
+        self._build_ui()
+
+        if config_error:
+            QMessageBox.warning(
+                self,
+                "שגיאה בקובץ config.json",
+                "לא הצלחתי לקרוא את config.json, ממשיכים עם הגדרות ברירת מחדל"
+                " (עמדת ניטור, בלי הערות טיפול).\n\n" + config_error,
+            )
+
+        if self.is_client:
+            self._start_client_timers()
+        else:
+            self._start_monitor_timers()
+
+        self._refresh_status_bar()
+
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+
+    def _init_monitor_state(self) -> None:
         self.logger.info("START | app booting | base_dir=%s", str(self.base_dir))
         self.logger.info(
             "CONFIG | ping_interval_sec=%s down_after=%s up_after=%s workers=%s",
@@ -109,6 +208,14 @@ class MainWindow(QMainWindow):
             str(self.base_dir / "sites.csv"),
             str(self.base_dir / "logs" / "monitor.log"),
         )
+        self.logger.info(
+            "NOTES | enabled=%s shared_dir=%s", self.notes_enabled, str(self.shared_dir)
+        )
+        if self.notes_enabled:
+            try:
+                self.shared_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self._report_shared_error("cannot create shared folder", e)
 
         # טוענים targets מה-CSV
         self.targets: list[LineTarget] = []
@@ -133,6 +240,19 @@ class MainWindow(QMainWindow):
         self.csv_path = self.base_dir / "sites.csv"
         self.csv_mtime = self.csv_path.stat().st_mtime if self.csv_path.exists() else 0
 
+    def _init_client_state(self) -> None:
+        # עמדת תומך: לא קוראת sites.csv ולא מריצה פינגים - רק מציגה את מה שעמדת הניטור כותבת
+        self.logger.info("START | support station | shared_dir=%s", str(self.shared_dir))
+        self.targets = []
+        self.pool = None
+        self._client_last_ok: datetime | None = None
+        self._client_started_at = datetime.now()
+        self._client_status_stamp: datetime | None = None
+        self._client_status_changed_at = datetime.now()
+        self._client_reader = _ClientReader()
+        self._client_reader.done.connect(self._on_client_read)
+
+    def _build_ui(self) -> None:
         # Model + View
         self.model = AlertsTableModel()
         self.table = QTableView()
@@ -205,9 +325,25 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(5, QHeaderView.Fixed)
         self.table.setColumnWidth(5, 190)
 
+        if self.notes_enabled:
+            # המקום הפנוי מתחלק שווה בשווה בין שם האתר לעמודת "טיפול"
+            header.setSectionResizeMode(NOTES_COLUMN, QHeaderView.Stretch)
+            self.table.doubleClicked.connect(self._edit_note)
+        else:
+            self.table.setColumnHidden(NOTES_COLUMN, True)
+
+        # פס אזהרה (עמדת תומך: אין חיבור / עמדת הניטור לא מעדכנת)
+        self.banner = QLabel("")
+        self.banner.setAlignment(Qt.AlignCenter)
+        self.banner.setStyleSheet(
+            "background-color: #b00020; color: white; font-size: 20px; font-weight: bold; padding: 8px;"
+        )
+        self.banner.hide()
+
         # Layout
         central = QWidget()
         layout = QVBoxLayout(central)
+        layout.addWidget(self.banner)
         layout.addWidget(self.table)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -226,6 +362,7 @@ class MainWindow(QMainWindow):
         self.status.addPermanentWidget(self.lbl_last)
         self.status.addPermanentWidget(self.lbl_counts)
 
+    def _start_monitor_timers(self) -> None:
         # Timer לעדכון duration (כל שניה)
         self.ui_tick = QTimer(self)
         self.ui_tick.setInterval(1000)
@@ -244,20 +381,45 @@ class MainWindow(QMainWindow):
         self.csv_timer.timeout.connect(self._check_csv_reload)
         self.csv_timer.start()
 
+        # הערות טיפול מעמדות התומכים
+        if self.notes_enabled:
+            self.notes_timer = QTimer(self)
+            self.notes_timer.setInterval(NOTES_POLL_MS)
+            self.notes_timer.timeout.connect(self._refresh_notes_monitor)
+            self.notes_timer.start()
+
         # ריצה ראשונה מיד
         QTimer.singleShot(200, self._run_ping_cycle)
 
-        self._refresh_status_bar()
+    def _start_client_timers(self) -> None:
+        self.ui_tick = QTimer(self)
+        self.ui_tick.setInterval(1000)
+        self.ui_tick.timeout.connect(self._tick_ui)
+        self.ui_tick.start()
+
+        self.client_timer = QTimer(self)
+        self.client_timer.setInterval(NOTES_POLL_MS)
+        self.client_timer.timeout.connect(self._poll_client)
+        self.client_timer.start()
+
+        QTimer.singleShot(200, self._poll_client)
 
     def closeEvent(self, event) -> None:
-        try:
-            self.pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+        if self.is_client:
+            self.client_timer.stop()
+        if self.pool is not None:
+            try:
+                self.pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         super().closeEvent(event)
 
     def _base_dir(self) -> Path:
         return self.base_dir
+
+    # ------------------------------------------------------------------
+    # Monitor station: CSV + pings
+    # ------------------------------------------------------------------
 
     def _apply_disabled_now(self) -> None:
         """
@@ -377,10 +539,8 @@ class MainWindow(QMainWindow):
 
         # אם אין קווים פעילים – מנקים תצוגה ומעדכנים סטטוס
         if not active_targets:
-            self.model.set_alerts([])
             self._prev_active_alert_ids = set()
-            self.lbl_last.setText("בדיקה אחרונה: " + datetime.now().strftime("%H:%M:%S"))
-            self._refresh_status_bar()
+            self._apply_rows([], now)
             return
 
         # Snapshot "now" so all results in this cycle share the same timestamp
@@ -444,9 +604,231 @@ class MainWindow(QMainWindow):
         self._prev_active_alert_ids = current_ids
         # -----------------------------------------------------
 
+        self._apply_rows(rows, now)
+
+    def _apply_rows(self, rows: list[AlertRow], now: datetime) -> None:
+        """Show the cycle's alerts, close notes of alerts that ended, publish status."""
+        new_rows = {r.key: r for r in rows}
+        if self.notes_enabled:
+            closed = [self._current_rows[k] for k in self._current_rows.keys() - new_rows.keys()]
+            if closed:
+                self._close_notes(closed, now)
+            self._publish_status(rows, now)
+        self._current_rows = new_rows
+
         self.model.set_alerts(rows)
         self.lbl_last.setText("בדיקה אחרונה: " + now.strftime("%H:%M:%S"))
         self._refresh_status_bar()
+
+    # ------------------------------------------------------------------
+    # Monitor station: notes + status in the shared folder
+    # ------------------------------------------------------------------
+
+    def _report_shared_error(self, what: str, err: Exception) -> None:
+        # Logged once per outage, not every few seconds
+        msg = f"{what}: {err}"
+        if self._shared_error is None:
+            self.logger.warning("NOTES | shared folder problem | %s", msg)
+        self._shared_error = msg
+
+    def _report_shared_ok(self) -> None:
+        if self._shared_error is not None:
+            self.logger.info("NOTES | shared folder reachable again")
+        self._shared_error = None
+
+    def _publish_status(self, rows: list[AlertRow], now: datetime) -> None:
+        try:
+            write_status(self.shared_dir, [r.to_dict() for r in rows], now)
+            self._report_shared_ok()
+        except OSError as e:
+            # הניטור ממשיך לעבוד גם בלי התיקייה המשותפת
+            self._report_shared_error("status.json write failed", e)
+
+    def _archive_and_delete(self, note: Note, now: datetime, reason: str, row: AlertRow | None = None) -> None:
+        if note.text:
+            try:
+                append_history(
+                    self.history_path, note, now, reason,
+                    line_code=row.line_code if row else "",
+                    down_since=row.down_since if row else None,
+                )
+            except OSError as e:
+                self.logger.warning("NOTES | history write failed: %s", e)
+            self.logger.info(
+                'NOTE CLOSED | site="%s" role=%s reason=%s author=%s text="%s"',
+                note.site_name, note.role, reason, note.author, note.text,
+            )
+        delete_note(self.shared_dir, note.key)
+
+    def _close_notes(self, closed_rows: list[AlertRow], now: datetime) -> None:
+        """The alert ended (line back up, disabled or paused): archive its note."""
+        try:
+            notes = read_notes(self.shared_dir)
+        except OSError as e:
+            self._report_shared_error("notes read failed", e)
+            return  # the orphan cleanup will catch them later
+
+        for row in closed_rows:
+            note = notes.pop(row.key, None)
+            if note is None:
+                continue
+            try:
+                self._archive_and_delete(note, now, "הקו חזר / ההתראה נסגרה", row)
+            except OSError as e:
+                self._report_shared_error("note delete failed", e)
+            self._orphan_since.pop(row.key, None)
+
+        self.notes = notes
+        self.model.set_notes(notes)
+
+    def _refresh_notes_monitor(self) -> None:
+        try:
+            notes = read_notes(self.shared_dir)
+        except OSError as e:
+            self._report_shared_error("notes read failed", e)
+            return
+
+        now = datetime.now()
+        for key, note in list(notes.items()):
+            # מי כתב ומתי לא מוצג בטבלה - נרשם כאן בלוג של עמדת הניטור
+            prev = self.notes.get(key)
+            if self._notes_loaded and (prev is None or prev.updated_at != note.updated_at or prev.text != note.text):
+                self.logger.info(
+                    'NOTE %s | site="%s" role=%s author=%s at=%s text="%s"',
+                    "CLEARED" if not note.text else ("NEW" if prev is None else "CHANGED"),
+                    note.site_name, note.role, note.author, note.updated_at.strftime("%H:%M:%S"), note.text,
+                )
+            try:
+                if not note.text:
+                    # התומך ניקה את ההערה
+                    delete_note(self.shared_dir, key)
+                    del notes[key]
+                    continue
+
+                if key in self._current_rows:
+                    self._orphan_since.pop(key, None)
+                    continue
+
+                # הערה בלי התראה פעילה (נכתבה בדיוק כשהקו חזר, או שהתוכנה הופעלה מחדש)
+                first_seen = self._orphan_since.setdefault(key, now)
+                if now - first_seen >= ORPHAN_NOTE_GRACE:
+                    self._archive_and_delete(note, now, "אין התראה פעילה")
+                    del notes[key]
+            except OSError as e:
+                self._report_shared_error("note cleanup failed", e)
+
+        self._orphan_since = {k: v for k, v in self._orphan_since.items() if k in notes}
+        self.notes = notes
+        self._notes_loaded = True
+        self.model.set_notes(notes)
+
+    # ------------------------------------------------------------------
+    # Support station: read status + notes
+    # ------------------------------------------------------------------
+
+    def _show_banner(self, text: str | None) -> None:
+        if text:
+            self.banner.setText(text)
+            self.banner.show()
+        else:
+            self.banner.hide()
+
+    def _client_connection_lost(self, now: datetime) -> bool:
+        last_ok = self._client_last_ok or self._client_started_at
+        return now - last_ok >= CONNECTION_GRACE
+
+    def _show_no_connection(self) -> None:
+        self._show_banner(f"⚠ אין חיבור לעמדת הניטור ({self.shared_dir})")
+
+    def _poll_client(self) -> None:
+        if self._client_reader.busy:
+            # הקריאה הקודמת עדיין תקועה (מחשב הניטור כבוי?) - לא מחכים לה כדי להזהיר
+            if self._client_connection_lost(datetime.now()):
+                self._shared_error = self._shared_error or "read in progress for too long"
+                self._show_no_connection()
+            return
+        self._client_reader.start(self.shared_dir)
+
+    def _on_client_read(self, result) -> None:
+        self._client_reader.busy = False
+        now = datetime.now()
+        if isinstance(result, Exception):
+            # קובץ שמתחלף ברגע הקריאה נכשל לפעמים - מזהירים רק אם זה נמשך
+            if self._client_last_ok is None or self._client_connection_lost(now):
+                if self._shared_error is None:
+                    self.logger.warning("CLIENT | cannot read shared folder: %s", result)
+                self._shared_error = str(result)
+                self._show_no_connection()
+            return
+
+        updated_at, rows, notes = result
+        if self._shared_error is not None:
+            self.logger.info("CLIENT | shared folder reachable again")
+            self._shared_error = None
+        self._client_last_ok = now
+
+        # עמדת הניטור כותבת status.json בכל סבב. אם הוא לא משתנה - היא תקועה או כבויה.
+        # נמדד לפי השעון המקומי, כך שהפרש שעונים בין המחשבים לא משנה.
+        if updated_at != self._client_status_stamp:
+            self._client_status_stamp = updated_at
+            self._client_status_changed_at = now
+        if now - self._client_status_changed_at >= STATUS_STALE_AFTER:
+            self._show_banner(f"⚠ עמדת הניטור לא מעדכנת מאז {updated_at:%H:%M:%S}")
+        else:
+            self._show_banner(None)
+
+        self._current_rows = {r.key: r for r in rows}
+        self.model.set_alerts(rows)
+        self.notes = notes
+        self.model.set_notes(notes)
+        self.lbl_last.setText("עדכון אחרון מעמדת הניטור: " + updated_at.strftime("%H:%M:%S"))
+        self._refresh_status_bar()
+
+    # ------------------------------------------------------------------
+    # Note editing (both stations)
+    # ------------------------------------------------------------------
+
+    def _edit_note(self, index: QModelIndex) -> None:
+        if not index.isValid():
+            return
+        row = self.model.row_at(index.row())
+        current = self.notes.get(row.key)
+
+        if self.is_client and self._shared_error is not None:
+            # כתיבה לתיקייה לא זמינה הייתה תוקעת את החלון לעשרות שניות
+            QMessageBox.warning(self, "שמירת הערה", "אין חיבור לעמדת הניטור, לא ניתן לשמור הערה כרגע.")
+            return
+
+        dlg = NoteDialog(
+            self, row.site_name, row.role_label,
+            current.text if current else "",
+            self.config.notes.presets,
+        )
+        if dlg.exec() != NoteDialog.Accepted:
+            return
+
+        text = dlg.text()
+        if current is None and not text:
+            return
+        try:
+            write_note(self.shared_dir, row.site_name, row.role, text, self.user_name)
+        except OSError as e:
+            self.logger.warning("NOTES | save failed: %s", e)
+            QMessageBox.critical(self, "שמירת הערה", f"לא הצלחתי לשמור את ההערה.\n\n{e}")
+            return
+
+        if self.is_client:
+            self.logger.info(
+                'NOTE SAVED | site="%s" role=%s author=%s text="%s"',
+                row.site_name, row.role, self.user_name, text,
+            )
+            self._poll_client()
+        else:
+            self._refresh_notes_monitor()  # logs the change in monitor.log
+
+    # ------------------------------------------------------------------
+    # UI refresh
+    # ------------------------------------------------------------------
 
     def _tick_ui(self) -> None:
         # רענון "משך נפילה" (עמודה 5)
@@ -457,6 +839,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_status_bar(self) -> None:
         active_alerts = self.model.rowCount()
+        if self.is_client:
+            self.lbl_counts.setText(f"תקלות פעילות: {active_alerts} | עמדת תומך ({self.user_name})")
+            return
         sites = len({t.site_name for t in self.targets})
         enabled_count = sum(1 for t in self.targets if getattr(t, "enabled", True))
         disabled_count = len(self.targets) - enabled_count

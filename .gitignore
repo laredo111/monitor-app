@@ -48,3 +48,5 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+# Notes shared folder (runtime data)
+shared/

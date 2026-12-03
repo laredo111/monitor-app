@@ -1,6 +1,17 @@
 {
+  "mode": "monitor",
   "recovery_mode": {
     "enabled": false,
     "keep_alert_minutes": 7
+  },
+  "notes": {
+    "enabled": true,
+    "shared_dir": "shared",
+    "presets": [
+      "הפסקת חשמל",
+      "תקלה כללית",
+      "נפתחה קריאה לבזק",
+      "טכנאי בדרך"
+    ]
   }
 }
